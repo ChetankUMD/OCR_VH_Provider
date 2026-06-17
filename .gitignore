@@ -216,3 +216,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Provider enrollment documents (sensitive — do not commit)
+documents/*.pdf
+documents/*.PDF
+documents/*.json
