@@ -58,8 +58,9 @@ _KEEP_PHRASES = frozenset([
 
 @dataclass
 class PageImage:
-    page_number: int  # 1-based
+    page_number: int   # 1-based
     jpeg_bytes: bytes
+    extracted_text: str = ""  # PyMuPDF digital text (empty for scanned/handwritten pages)
 
     def to_base64(self) -> str:
         return base64.standard_b64encode(self.jpeg_bytes).decode()
@@ -85,7 +86,8 @@ def load_pdf(path: str | Path) -> list[PageImage]:
     for i, page in enumerate(doc, start=1):
         pix = page.get_pixmap(matrix=matrix, colorspace=fitz.csRGB)
         img_bytes = pix.tobytes("jpeg")
-        pages.append(PageImage(page_number=i, jpeg_bytes=img_bytes))
+        text = page.get_text("text")
+        pages.append(PageImage(page_number=i, jpeg_bytes=img_bytes, extracted_text=text))
 
     doc.close()
     return pages

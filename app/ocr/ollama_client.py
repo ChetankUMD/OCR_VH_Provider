@@ -1,13 +1,19 @@
 """
 Ollama backend for classification and extraction.
 
-Uses Ollama's OpenAI-compatible API (http://localhost:11434/v1).
-Requires a vision-capable model such as:
-  - mistral-small3.1  (Mistral with vision)
-  - pixtral           (Mistral's dedicated vision model)
-  - llava / llava-llama3
+Supports both text-only and vision-capable models automatically:
 
-Text-only models (plain 'mistral', 'mistral-nemo', etc.) will fail on image pages.
+  Text-only models (e.g. mistral, mistral-nemo):
+    — Uses PyMuPDF-extracted text from each page
+    — Fast and lightweight
+    — Cannot process handwritten or scanned pages (no text to read)
+
+  Vision models (e.g. pixtral, mistral-small3.1, llava):
+    — Sends page images directly to the model
+    — Can read handwriting and scanned documents
+    — Requires more VRAM
+
+The model type is detected automatically from the model name.
 """
 
 from __future__ import annotations
@@ -15,7 +21,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Any
 
 import httpx
 
@@ -26,24 +31,70 @@ from .prompts import CLASSIFIER_SYSTEM, EXTRACTOR_SYSTEM, EXTRACTOR_USER
 
 logger = logging.getLogger(__name__)
 
-# No timeout at all — local models can take several minutes per page
-_TIMEOUT = httpx.Timeout(None)
+_TIMEOUT = httpx.Timeout(None)  # no timeout — local models can be very slow
 
-# ── JSON classifier prompt (replaces tool_use which Ollama doesn't support) ──
-_CLASSIFY_INSTRUCTIONS = """\
-Examine the document page image above. Classify it and return ONLY a valid JSON object
-with exactly these fields — no markdown fences, no extra text:
+# Model name substrings that indicate vision capability
+_VISION_KEYWORDS = frozenset([
+    "pixtral", "llava", "bakllava", "moondream",
+    "minicpm", "small3", "vision", "cogvlm",
+])
 
-{
-  "page_type": "<enrollment_form | handwritten_form | acknowledgment | terms_and_conditions | instructions | signature_page | blank_or_cover | other>",
+
+def _is_vision_model(model_name: str) -> bool:
+    lower = model_name.lower()
+    return any(kw in lower for kw in _VISION_KEYWORDS)
+
+
+# ── Prompts for text-only mode ────────────────────────────────────────────────
+
+_CLASSIFY_TEXT_PROMPT = """\
+You are given text extracted from a provider enrollment document page.
+Classify it and return ONLY a valid JSON object with exactly these fields — \
+no markdown fences, no extra text:
+
+{{
+  "page_type": "<enrollment_form | handwritten_form | acknowledgment | \
+terms_and_conditions | instructions | signature_page | blank_or_cover | other>",
   "confidence": <0.0-1.0>,
   "has_handwriting": <true|false>,
   "contains_provider_data": <true|false>,
-  "reason": "<one sentence explaining the classification>"
-}
+  "reason": "<one sentence>"
+}}
 
-contains_provider_data must be true only if the page has filled-in provider/practitioner
-enrollment information (name, NPI, license numbers, credentials, history, etc.).
+contains_provider_data = true only if the page has filled-in provider/practitioner
+data (name, NPI, DOB, license numbers, credentials, practice history, etc.).
+
+Page text:
+{text}
+"""
+
+_EXTRACT_TEXT_PROMPT = """\
+You are given text extracted from a provider enrollment document page.
+Extract ALL filled-in fields and return ONLY valid JSON — no markdown, no preamble.
+
+{system_reminder}
+
+Page text:
+{text}
+"""
+
+# ── Prompts for vision mode ────────────────────────────────────────────────────
+
+_CLASSIFY_IMAGE_PROMPT = """\
+Examine the document page image. Classify it and return ONLY a valid JSON object
+with exactly these fields — no markdown fences, no extra text:
+
+{{
+  "page_type": "<enrollment_form | handwritten_form | acknowledgment | \
+terms_and_conditions | instructions | signature_page | blank_or_cover | other>",
+  "confidence": <0.0-1.0>,
+  "has_handwriting": <true|false>,
+  "contains_provider_data": <true|false>,
+  "reason": "<one sentence>"
+}}
+
+contains_provider_data = true only if the page has filled-in provider/practitioner
+data (name, NPI, DOB, license numbers, credentials, practice history, etc.).
 Handwritten pages are valuable — never mark them as blank.
 """
 
@@ -52,40 +103,34 @@ def _parse_json(text: str) -> dict:
     text = text.strip()
     text = re.sub(r"^```(?:json)?\s*", "", text)
     text = re.sub(r"\s*```$", "", text)
-    # Extract first JSON object if there's surrounding text
     match = re.search(r"\{.*\}", text, re.DOTALL)
     if match:
         text = match.group()
     return json.loads(text)
 
 
-def _image_content(page: PageImage) -> list[dict]:
-    """Build an OpenAI-compatible content array with one image + instruction."""
-    return [
-        {
-            "type": "image_url",
-            "image_url": {"url": f"data:image/jpeg;base64,{page.to_base64()}"},
-        }
-    ]
-
-
 class OllamaClient:
     def __init__(self, host: str, model: str):
         self.model = model
+        self.vision = _is_vision_model(model)
         self._http = httpx.Client(
             base_url=host.rstrip("/") + "/v1",
             timeout=_TIMEOUT,
         )
+        logger.info(
+            "OllamaClient: model=%s  mode=%s",
+            model,
+            "vision" if self.vision else "text-only",
+        )
 
     def _chat(self, messages: list[dict], system: str | None = None) -> str:
-        payload_messages: list[dict] = []
+        payload: list[dict] = []
         if system:
-            payload_messages.append({"role": "system", "content": system})
-        payload_messages.extend(messages)
-
+            payload.append({"role": "system", "content": system})
+        payload.extend(messages)
         response = self._http.post(
             "/chat/completions",
-            json={"model": self.model, "messages": payload_messages, "stream": False},
+            json={"model": self.model, "messages": payload, "stream": False},
         )
         response.raise_for_status()
         return response.json()["choices"][0]["message"]["content"]
@@ -94,13 +139,42 @@ class OllamaClient:
 
     def classify_page(self, page: PageImage) -> ClassificationResult:
         try:
-            content = _image_content(page) + [
-                {"type": "text", "text": _CLASSIFY_INSTRUCTIONS}
-            ]
-            raw = self._chat(
-                messages=[{"role": "user", "content": content}],
-                system=CLASSIFIER_SYSTEM,
-            )
+            if self.vision:
+                content = [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:image/jpeg;base64,{page.to_base64()}"},
+                    },
+                    {"type": "text", "text": _CLASSIFY_IMAGE_PROMPT},
+                ]
+                raw = self._chat(
+                    messages=[{"role": "user", "content": content}],
+                    system=CLASSIFIER_SYSTEM,
+                )
+            else:
+                page_text = page.extracted_text.strip()
+                if not page_text:
+                    # Text-only model + no extractable text = handwritten or scanned.
+                    # Cannot classify without vision — mark as unprocessable.
+                    logger.warning(
+                        "Page %d: no extractable text for text-only model — cannot process",
+                        page.page_number,
+                    )
+                    return ClassificationResult(
+                        page_number=page.page_number,
+                        page_type="handwritten_form",
+                        confidence=0.0,
+                        has_handwriting=True,
+                        contains_provider_data=False,
+                        reason="No extractable text — page is handwritten or scanned; "
+                               "text-only model cannot read it. Use a vision model (pixtral) instead.",
+                        should_extract=False,
+                    )
+                raw = self._chat(
+                    messages=[{"role": "user", "content": _CLASSIFY_TEXT_PROMPT.format(text=page_text)}],
+                    system=CLASSIFIER_SYSTEM,
+                )
+
             data = _parse_json(raw)
             page_type = data.get("page_type", "other")
             contains_provider_data = bool(data.get("contains_provider_data", False))
@@ -114,6 +188,7 @@ class OllamaClient:
                 reason=data.get("reason", ""),
                 should_extract=should_extract,
             )
+
         except Exception as exc:
             logger.warning("Ollama classify failed page %d: %s", page.page_number, exc)
             return ClassificationResult(
@@ -131,10 +206,12 @@ class OllamaClient:
     ) -> list[ClassificationResult]:
         results = []
         total = len(pages)
+        mode = "vision" if self.vision else "text-only"
         for page in pages:
             if not quiet:
                 print(
-                    f"  Classifying page {page.page_number}/{total} (Ollama)...",
+                    f"  Classifying page {page.page_number}/{total} "
+                    f"(Ollama/{mode})...",
                     end="\r", flush=True,
                 )
             results.append(self.classify_page(page))
@@ -145,13 +222,46 @@ class OllamaClient:
     # ── Extraction ────────────────────────────────────────────────────────────
 
     def extract_page(self, page: PageImage, has_handwriting: bool = False) -> ExtractionResult:
-        content = _image_content(page) + [{"type": "text", "text": EXTRACTOR_USER}]
         last_error: Exception | None = None
+
+        if self.vision:
+            content = [
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/jpeg;base64,{page.to_base64()}"},
+                },
+                {"type": "text", "text": EXTRACTOR_USER},
+            ]
+            system = EXTRACTOR_SYSTEM
+        else:
+            page_text = page.extracted_text.strip()
+            if not page_text:
+                logger.warning(
+                    "Page %d: no extractable text for text-only model — skipping extraction",
+                    page.page_number,
+                )
+                return ExtractionResult(
+                    page_number=page.page_number,
+                    has_handwriting=has_handwriting,
+                    error="No extractable text — page is handwritten or scanned; "
+                          "text-only model cannot read it. Use a vision model (pixtral) instead.",
+                )
+            content = [
+                {
+                    "type": "text",
+                    "text": _EXTRACT_TEXT_PROMPT.format(
+                        system_reminder=EXTRACTOR_USER,
+                        text=page_text,
+                    ),
+                }
+            ]
+            system = EXTRACTOR_SYSTEM
+
         for attempt in range(1, 4):
             try:
                 raw = self._chat(
                     messages=[{"role": "user", "content": content}],
-                    system=EXTRACTOR_SYSTEM,
+                    system=system,
                 )
                 data = _parse_json(raw)
                 return ExtractionResult(
@@ -169,6 +279,7 @@ class OllamaClient:
                     "Ollama extract page %d attempt %d: %s",
                     page.page_number, attempt, exc,
                 )
+
         logger.error("Ollama extract page %d failed: %s", page.page_number, last_error)
         return ExtractionResult(
             page_number=page.page_number,
@@ -184,14 +295,15 @@ class OllamaClient:
     ) -> list[ExtractionResult]:
         results = []
         total = len(pages)
+        mode = "vision" if self.vision else "text-only"
         for idx, page in enumerate(pages, start=1):
             if not quiet:
                 print(
-                    f"  Extracting page {page.page_number} ({idx}/{total}) [Ollama — may be slow]...",
+                    f"  Extracting page {page.page_number} ({idx}/{total}) "
+                    f"[Ollama/{mode}]...",
                     end="\r", flush=True,
                 )
-            has_hw = handwriting_map.get(page.page_number, False)
-            results.append(self.extract_page(page, has_handwriting=has_hw))
+            results.append(self.extract_page(page, handwriting_map.get(page.page_number, False)))
         if not quiet:
             print()
         return results

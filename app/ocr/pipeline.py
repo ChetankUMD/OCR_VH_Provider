@@ -22,7 +22,7 @@ DEFAULT_MODEL = "claude-haiku-4-5"           # switch to claude-opus-4-8 for pro
 DEFAULT_CLASSIFIER_MODEL = "claude-haiku-4-5"
 
 DEFAULT_OLLAMA_HOST = "http://localhost:11434"
-DEFAULT_OLLAMA_MODEL = "pixtral"
+DEFAULT_OLLAMA_MODEL = "mistral"
 
 DEFAULT_AZURE_API_VERSION = "2024-12-01-preview"
 DEFAULT_AZURE_EXTRACTION_DEPLOYMENT = "gpt-4o"
