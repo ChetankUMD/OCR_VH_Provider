@@ -69,38 +69,89 @@ python main.py documents/enrollment.pdf --pretty -o documents/result.json
 
 ---
 
-## Configuration
+## Configuration & switching providers
 
-All settings can be set in `.env` (copy from `.env.example`):
+All settings live in `.env` (copy from `.env.example`). **Only one line controls which provider runs** — `OCR_PROVIDER`. The run command is identical regardless.
+
+```bash
+python main.py documents/enrollment.pdf --pretty -o documents/result.json
+```
+
+---
+
+### Anthropic (default)
 
 ```env
-ANTHROPIC_API_KEY=sk-ant-...
-
-# Provider: anthropic (default) or ollama
 OCR_PROVIDER=anthropic
+ANTHROPIC_API_KEY=sk-ant-...
+OCR_MODEL=claude-haiku-4-5            # extraction model
+OCR_CLASSIFIER_MODEL=claude-haiku-4-5 # classifier model
+```
 
-# Anthropic models
-OCR_MODEL=claude-haiku-4-5           # extraction
-OCR_CLASSIFIER_MODEL=claude-haiku-4-5 # classification
+**Model options for `OCR_MODEL`:**
 
-# Ollama settings (when OCR_PROVIDER=ollama)
+| Use case | Model |
+|---|---|
+| Testing | `claude-haiku-4-5` |
+| Balanced | `claude-sonnet-4-6` |
+| Production | `claude-opus-4-8` |
+| Best available | `claude-mythos-5` *(Project Glasswing only)* |
+
+Override model on the fly without editing `.env`:
+```bash
+python main.py documents/enrollment.pdf --model claude-opus-4-8 --pretty
+```
+
+---
+
+### Ollama — local / offline
+
+No API key or internet required. Requires a **vision-capable** model.
+
+```env
+OCR_PROVIDER=ollama
 OCR_OLLAMA_HOST=http://localhost:11434
 OCR_OLLAMA_MODEL=pixtral
 ```
 
-### Model recommendations
-
-| Use case | `OCR_MODEL` |
-|---|---|
-| Testing | `claude-haiku-4-5` |
-| Balanced | `claude-sonnet-4-6` |
-| Production (best accuracy) | `claude-opus-4-8` |
-| Best available | `claude-mythos-5` *(Project Glasswing access required)* |
-
-CLI flags override `.env` values:
+Pull a model first:
 ```bash
-python main.py documents/enrollment.pdf --model claude-opus-4-8 --pretty
+ollama pull pixtral          # Mistral's vision model (recommended)
+# or
+ollama pull mistral-small3.1
+# or
+ollama pull llava-llama3
 ```
+
+> Text-only models (`mistral`, `mistral-nemo`) will not work — the pipeline sends images.
+
+---
+
+### Azure OpenAI
+
+No changes to code. Get the values from **Azure Portal → your OpenAI resource → Keys and Endpoint**.
+
+```env
+OCR_PROVIDER=azure
+AZURE_OPENAI_API_KEY=your_azure_key
+AZURE_OPENAI_ENDPOINT=https://your-resource.openai.azure.com/
+AZURE_OPENAI_API_VERSION=2024-12-01-preview
+OCR_AZURE_EXTRACTION_DEPLOYMENT=gpt-4o       # name you gave when deploying the model
+OCR_AZURE_CLASSIFIER_DEPLOYMENT=gpt-4o-mini
+```
+
+> `OCR_AZURE_EXTRACTION_DEPLOYMENT` and `OCR_AZURE_CLASSIFIER_DEPLOYMENT` are the **deployment names** you created inside your Azure OpenAI resource, not the model family names.
+
+---
+
+### Provider comparison
+
+| Provider | Internet required | API key | Handwriting quality | Cost (100-page doc) |
+|---|---|---|---|---|
+| Anthropic Haiku | Yes | Anthropic | Fair | ~$0.20 |
+| Anthropic Opus | Yes | Anthropic | Excellent | ~$1.00 |
+| Azure GPT-4o | Yes | Azure | Very good | ~$0.31 |
+| Ollama Pixtral | No | None | Fair | Free |
 
 ---
 
@@ -203,5 +254,6 @@ OCR_VH_Provider/
     ├── extractor.py         Data extractor with confidence scores + prompt caching
     ├── aggregator.py        Pure-Python merge across pages
     ├── pipeline.py          5-phase orchestrator
-    └── ollama_client.py     Ollama backend (classification + extraction)
+    ├── ollama_client.py     Ollama backend (classification + extraction)
+    └── azure_client.py      Azure OpenAI backend (classification + extraction)
 ```

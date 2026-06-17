@@ -17,10 +17,16 @@ from .ingest import PrefilterResult, load_pdf, prefilter_pages
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "claude-haiku-4-5"          # switch to claude-opus-4-8 for production
+# ── Defaults ──────────────────────────────────────────────────────────────────
+DEFAULT_MODEL = "claude-haiku-4-5"           # switch to claude-opus-4-8 for production
 DEFAULT_CLASSIFIER_MODEL = "claude-haiku-4-5"
+
 DEFAULT_OLLAMA_HOST = "http://localhost:11434"
 DEFAULT_OLLAMA_MODEL = "pixtral"
+
+DEFAULT_AZURE_API_VERSION = "2024-12-01-preview"
+DEFAULT_AZURE_EXTRACTION_DEPLOYMENT = "gpt-4o"
+DEFAULT_AZURE_CLASSIFIER_DEPLOYMENT = "gpt-4o-mini"
 
 
 def run(
@@ -34,24 +40,57 @@ def run(
 
     Returns a dict with keys: metadata, extraction
 
-    Provider selection via OCR_PROVIDER env var:
-      anthropic  (default) — uses Anthropic API for classification + extraction
-      ollama               — uses local Ollama for classification + extraction
+    Choose provider via OCR_PROVIDER env var (default: anthropic):
+      anthropic  — Anthropic cloud API  (ANTHROPIC_API_KEY required)
+      ollama     — Local Ollama          (OCR_OLLAMA_HOST, OCR_OLLAMA_MODEL)
+      azure      — Azure OpenAI          (AZURE_OPENAI_* vars required)
     """
     provider = os.environ.get("OCR_PROVIDER", "anthropic").lower()
     start = time.monotonic()
     pdf_path = Path(pdf_path)
 
+    # ── Provider setup ────────────────────────────────────────────────────────
     if provider == "ollama":
         from .ollama_client import OllamaClient
         ollama_host = os.environ.get("OCR_OLLAMA_HOST", DEFAULT_OLLAMA_HOST)
         ollama_model = os.environ.get("OCR_OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
         ollama = OllamaClient(host=ollama_host, model=ollama_model)
+        _extraction_label = ollama_model
+        _classifier_label = ollama_model
+        _extra = {"ollama_host": ollama_host, "ollama_model": ollama_model}
         if not quiet:
             print(f"  Provider: Ollama  host={ollama_host}  model={ollama_model}")
+
+    elif provider == "azure":
+        from .azure_client import AzureClient
+        azure_endpoint = os.environ.get("AZURE_OPENAI_ENDPOINT", "")
+        azure_api_key = os.environ.get("AZURE_OPENAI_API_KEY", "")
+        azure_api_version = os.environ.get("AZURE_OPENAI_API_VERSION", DEFAULT_AZURE_API_VERSION)
+        azure_extraction = os.environ.get("OCR_AZURE_EXTRACTION_DEPLOYMENT", DEFAULT_AZURE_EXTRACTION_DEPLOYMENT)
+        azure_classifier = os.environ.get("OCR_AZURE_CLASSIFIER_DEPLOYMENT", DEFAULT_AZURE_CLASSIFIER_DEPLOYMENT)
+        azure = AzureClient(
+            endpoint=azure_endpoint,
+            api_key=azure_api_key,
+            api_version=azure_api_version,
+            extraction_deployment=azure_extraction,
+            classifier_deployment=azure_classifier,
+        )
+        _extraction_label = azure_extraction
+        _classifier_label = azure_classifier
+        _extra = {
+            "azure_endpoint": azure_endpoint,
+            "azure_extraction_deployment": azure_extraction,
+            "azure_classifier_deployment": azure_classifier,
+        }
+        if not quiet:
+            print(f"  Provider: Azure OpenAI  extraction={azure_extraction}  classifier={azure_classifier}")
+
     else:
-        anthropic_client = anthropic.Anthropic()
         provider = "anthropic"
+        anthropic_client = anthropic.Anthropic()
+        _extraction_label = model
+        _classifier_label = classifier_model
+        _extra = {}
 
     # ── Phase 1: Ingest ──────────────────────────────────────────────────────
     if not quiet:
@@ -80,27 +119,27 @@ def run(
     if not pages_after_prefilter:
         elapsed = time.monotonic() - start
         return _build_output(
-            pdf_path=pdf_path,
-            total_pages=total_pages,
-            prefilter_results=prefilter_results,
-            relevant_pages=0,
-            provider=provider,
-            model=ollama_model if provider == "ollama" else model,
-            classifier_model=ollama_model if provider == "ollama" else classifier_model,
-            classifications=[],
-            extraction={},
-            elapsed=elapsed,
-            extra={"ollama_host": ollama_host, "ollama_model": ollama_model} if provider == "ollama" else {},
+            pdf_path=pdf_path, total_pages=total_pages,
+            prefilter_results=prefilter_results, relevant_pages=0,
+            provider=provider, extraction_label=_extraction_label,
+            classifier_label=_classifier_label, classifications=[],
+            extraction={}, elapsed=elapsed, extra=_extra,
         )
 
     # ── Phase 3: Classify ────────────────────────────────────────────────────
     if provider == "ollama":
         if not quiet:
-            print(f"[3/5] Classifying pages one-by-one (Ollama: {ollama_model})")
+            print(f"[3/5] Classifying pages one-by-one (Ollama: {_classifier_label})")
         classifications = ollama.classify_all(pages_after_prefilter, quiet=quiet)
+
+    elif provider == "azure":
+        if not quiet:
+            print(f"[3/5] Classifying pages in batches (Azure: {_classifier_label})")
+        classifications = azure.classify_all(pages_after_prefilter, quiet=quiet)
+
     else:
         if not quiet:
-            print(f"[3/5] Classifying pages in batches (model: {classifier_model})")
+            print(f"[3/5] Classifying pages in batches (model: {_classifier_label})")
         classifications = classify_all(
             anthropic_client, pages_after_prefilter, model=classifier_model, quiet=quiet
         )
@@ -118,17 +157,11 @@ def run(
     if not relevant:
         elapsed = time.monotonic() - start
         return _build_output(
-            pdf_path=pdf_path,
-            total_pages=total_pages,
-            prefilter_results=prefilter_results,
-            relevant_pages=0,
-            provider=provider,
-            model=ollama_model if provider == "ollama" else model,
-            classifier_model=ollama_model if provider == "ollama" else classifier_model,
-            classifications=classifications,
-            extraction={},
-            elapsed=elapsed,
-            extra={"ollama_host": ollama_host, "ollama_model": ollama_model} if provider == "ollama" else {},
+            pdf_path=pdf_path, total_pages=total_pages,
+            prefilter_results=prefilter_results, relevant_pages=0,
+            provider=provider, extraction_label=_extraction_label,
+            classifier_label=_classifier_label, classifications=classifications,
+            extraction={}, elapsed=elapsed, extra=_extra,
         )
 
     # ── Phase 4: Extract ─────────────────────────────────────────────────────
@@ -138,19 +171,24 @@ def run(
 
     if provider == "ollama":
         if not quiet:
-            print(f"[4/5] Extracting data (Ollama: {ollama_model} — no timeout)")
+            print(f"[4/5] Extracting data (Ollama: {_extraction_label} — no timeout)")
         extractions = ollama.extract_all(
             pages_to_extract, handwriting_map=handwriting_map, quiet=quiet
         )
+
+    elif provider == "azure":
+        if not quiet:
+            print(f"[4/5] Extracting data (Azure: {_extraction_label})")
+        extractions = azure.extract_all(
+            pages_to_extract, handwriting_map=handwriting_map, quiet=quiet
+        )
+
     else:
         if not quiet:
-            print(f"[4/5] Extracting data (model: {model})")
+            print(f"[4/5] Extracting data (model: {_extraction_label})")
         extractions = extract_all(
-            anthropic_client,
-            pages_to_extract,
-            handwriting_map=handwriting_map,
-            model=model,
-            quiet=quiet,
+            anthropic_client, pages_to_extract,
+            handwriting_map=handwriting_map, model=model, quiet=quiet,
         )
 
     # ── Phase 5: Aggregate ───────────────────────────────────────────────────
@@ -159,23 +197,12 @@ def run(
     extraction = aggregate(extractions)
 
     elapsed = time.monotonic() - start
-
-    extra = {}
-    if provider == "ollama":
-        extra = {"ollama_host": ollama_host, "ollama_model": ollama_model}
-
     return _build_output(
-        pdf_path=pdf_path,
-        total_pages=total_pages,
-        prefilter_results=prefilter_results,
-        relevant_pages=len(relevant),
-        provider=provider,
-        model=model if provider == "anthropic" else ollama_model,
-        classifier_model=classifier_model if provider == "anthropic" else ollama_model,
-        classifications=classifications,
-        extraction=extraction,
-        elapsed=elapsed,
-        extra=extra,
+        pdf_path=pdf_path, total_pages=total_pages,
+        prefilter_results=prefilter_results, relevant_pages=len(relevant),
+        provider=provider, extraction_label=_extraction_label,
+        classifier_label=_classifier_label, classifications=classifications,
+        extraction=extraction, elapsed=elapsed, extra=_extra,
     )
 
 
@@ -186,8 +213,8 @@ def _build_output(
     prefilter_results: list[PrefilterResult],
     relevant_pages: int,
     provider: str,
-    model: str,
-    classifier_model: str,
+    extraction_label: str,
+    classifier_label: str,
     classifications: list,
     extraction: dict,
     elapsed: float,
@@ -195,7 +222,6 @@ def _build_output(
 ) -> dict[str, Any]:
     prefilter_skipped = [r for r in prefilter_results if r.skipped]
 
-    # Pages skipped by the API classifier
     classifier_skipped_breakdown: dict[str, list[int]] = {}
     for c in classifications:
         if not c.should_extract:
@@ -216,8 +242,8 @@ def _build_output(
             },
             "classifier_skipped": classifier_skipped_breakdown,
             "provider": provider,
-            "extraction_model": model,
-            "classifier_model": classifier_model,
+            "extraction_model": extraction_label,
+            "classifier_model": classifier_label,
             "processing_time_seconds": round(elapsed, 2),
             **extra,
         },
