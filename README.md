@@ -111,14 +111,14 @@ No API key or internet required. Requires a **vision-capable** model.
 ```env
 OCR_PROVIDER=ollama
 OCR_OLLAMA_HOST=http://localhost:11434
-OCR_OLLAMA_MODEL=pixtral
+OCR_OLLAMA_MODEL=mistral-small
 ```
 
 Pull a model first:
 ```bash
-ollama pull pixtral          # Mistral's vision model (recommended)
+ollama pull mistral-small    # Mistral Small 3.1 with vision (recommended)
 # or
-ollama pull mistral-small3.1
+ollama pull pixtral          # Mistral's dedicated vision model
 # or
 ollama pull llava-llama3
 ```
@@ -219,15 +219,15 @@ OCR_AZURE_CLASSIFIER_DEPLOYMENT=gpt-4o-mini
 
 1. Install [Ollama](https://ollama.com) and pull a vision-capable model:
    ```bash
-   ollama pull pixtral
+   ollama pull mistral-small    # recommended
    # or
-   ollama pull mistral-small3.1
+   ollama pull pixtral
    ```
 
 2. Set in `.env`:
    ```env
    OCR_PROVIDER=ollama
-   OCR_OLLAMA_MODEL=pixtral
+   OCR_OLLAMA_MODEL=mistral-small
    ```
 
 3. Run normally — no API key required:

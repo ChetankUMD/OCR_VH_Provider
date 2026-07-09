@@ -39,10 +39,20 @@ _VISION_KEYWORDS = frozenset([
     "minicpm", "small3", "vision", "cogvlm",
 ])
 
+# Full base model names that support vision but don't match a keyword.
+# "mistral-small" on Ollama resolves to mistral-small3.1 (vision-capable).
+_VISION_NAMED_MODELS = frozenset([
+    "mistral-small",
+    "mistral-small3",
+])
+
 
 def _is_vision_model(model_name: str) -> bool:
-    lower = model_name.lower()
-    return any(kw in lower for kw in _VISION_KEYWORDS)
+    # Strip tag suffix (e.g. "mistral-small:latest" → "mistral-small")
+    base = model_name.lower().split(":")[0].strip()
+    if base in _VISION_NAMED_MODELS:
+        return True
+    return any(kw in base for kw in _VISION_KEYWORDS)
 
 
 # ── Prompts for text-only mode ────────────────────────────────────────────────
@@ -246,15 +256,11 @@ class OllamaClient:
                     error="No extractable text — page is handwritten or scanned; "
                           "text-only model cannot read it. Use a vision model (pixtral) instead.",
                 )
-            content = [
-                {
-                    "type": "text",
-                    "text": _EXTRACT_TEXT_PROMPT.format(
-                        system_reminder=EXTRACTOR_USER,
-                        text=page_text,
-                    ),
-                }
-            ]
+            # Text-only Ollama models require plain string content, not an array.
+            content = _EXTRACT_TEXT_PROMPT.format(
+                system_reminder=EXTRACTOR_USER,
+                text=page_text,
+            )
             system = EXTRACTOR_SYSTEM
 
         for attempt in range(1, 4):
